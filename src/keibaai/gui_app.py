@@ -506,12 +506,15 @@ def run_prediction(conn, date: dt.date) -> bool:
             status.update(label="学習して予想しています(数分かかります)")
             raw, flow = gui.predict_with_flow(conn, date)
             status.update(label="予想を保存しています")
-            gui.save_prediction(conn, raw, flow)
+            saved = gui.save_prediction(conn, raw, flow, refresh_unstarted=True)
             st.session_state["prediction"] = (date, gui.add_marks(raw))
             st.session_state.pop("prediction_saved", None)
             status.update(label="予想の見解に使う、各要素の値を計算しています(初めてのときは1〜2分かかります)")
             _race_factor_values(conn, date, None)
-            status.update(label="予想ができました", state="complete", expanded=False)
+            if saved:
+                status.update(label=f"予想ができました(保存 {saved}頭分)", state="complete", expanded=False)
+            else:
+                status.update(label="予想ができました(保存は0頭分でした)", state="complete", expanded=False)
     except ValueError as e:
         st.error(str(e))
         return False

@@ -72,6 +72,19 @@ CREATE TABLE IF NOT EXISTS predictions (
     p_win_ability REAL, p_win_market REAL, ev_ability REAL, ev_market REAL, after_result INTEGER,
     PRIMARY KEY (race_id, number)
 );
+-- 画面で予想を取り直して predictions を置き換えたときに、置き換える前の保存を退避する場所。
+-- 読み手は predictions だけを見る(前夜の予想と直前予想の比較や、置き換えの検証に使うための記録)
+CREATE TABLE IF NOT EXISTS predictions_history (
+    race_id TEXT NOT NULL, number INTEGER NOT NULL, saved_at TEXT,
+    date TEXT, venue TEXT, round INTEGER, race_name TEXT, horse_name TEXT, jockey TEXT,
+    win_odds REAL, popularity INTEGER, mark TEXT, star TEXT, conf_mark TEXT,
+    conf_version INTEGER, star_version INTEGER, margin REAL, n_runners INTEGER,
+    p_win_ability REAL, p_win_market REAL, ev_ability REAL, ev_market REAL, after_result INTEGER,
+    p_win_quality REAL, p_win_fit REAL, p_win_rotation REAL, p_win_human REAL, p_win_track REAL,
+    p_win_pedigree REAL, p_win_training REAL,
+    archived_at TEXT,
+    id INTEGER PRIMARY KEY AUTOINCREMENT
+);
 -- 実運用の成績(予想と確定結果の照合)の、日ごとの集計(weekly の live_daily)。成績ページが開くたびに
 -- 全期間を計算し直さないよう、確定した日の分をここに保存し、画面はこれを読む。
 -- version は集計の出し方の版。出し方を変えたら版を上げて、保存済みの行は計算し直す

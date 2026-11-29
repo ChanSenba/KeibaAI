@@ -436,6 +436,117 @@ def test_gui_saves_a_missed_day_after_results():
     assert gui.save_prediction(conn, pred_table("202505010201", "2025-02-01"), now=dt.datetime(2025, 3, 2, 3)) == 0  # 古い日は保存しない
 
 
+def add_entry_start(conn, race_id, date, start_time):
+    conn.execute("INSERT INTO entry_races (race_id, name, date, venue, round, start_time) "
+                 "VALUES (?, 'テスト特別', ?, '東京', 1, ?)", (race_id, date, start_time))
+
+
+def test_gui_refresh_updates_unstarted_race_after_freeze():
+    """画面で予想し直したとき(refresh_unstarted)は、当日の未発走レースは昼でも取り直した予想で更新する。"""
+    from keibaai import gui
+
+    conn = db.connect(":memory:")
+    add_entry_start(conn, "202505010101", "2025-03-01", "15:40")
+    weekly.save_predictions(conn, pred_table(), dt.datetime(2025, 2, 28, 20))  # 前夜の保存(weekly)
+    t = pred_table(); t["win_odds"] = 99.0
+    assert gui.save_prediction(conn, t, now=dt.datetime(2025, 3, 1, 13)) == 0  # refresh なしは今までどおり凍結
+    assert gui.save_prediction(conn, t, now=dt.datetime(2025, 3, 1, 13), refresh_unstarted=True) == 5
+    row = conn.execute("SELECT win_odds, saved_at, conf_version, star_version, margin, n_runners, mark "
+                       "FROM predictions WHERE number = 1").fetchone()
+    assert row[0] == 99.0 and row[1] == "2025-03-01T13:00:00"  # 新しい saved_at のバッチになっている
+    assert row[2] == 1 and row[3] == 1 and row[4] is not None and row[5] == 5 and row[6] == "◎"  # weekly と同じ形の列
+    hist = conn.execute("SELECT win_odds, saved_at, archived_at FROM predictions_history ORDER BY number").fetchall()
+    assert len(hist) == 5 and hist[0] == (2.0, "2025-02-28T20:00:00", "2025-03-01T13:00:00")  # 置き換え前が履歴に残る
+    add_result(conn, "202505010101", "2025-03-01", [1, 2, 3, 4, 5])
+    assert weekly.review_day(conn, "2025-03-01").summary["races"] == 1  # 更新した予想で回顧できる
+    assert weekly.saved_after_results(conn, "2025-03-01") == 0  # 発走前に保存した予想として数える
+
+
+def test_gui_refresh_skips_started_finished_unknown_and_past_races():
+    """発走済み(発走時刻ちょうども含む)・結果が出た・発走時刻が分からない・過去の日は、refresh でも書き換えない。"""
+    from keibaai import gui
+
+    conn = db.connect(":memory:")
+    add_entry_start(conn, "202505010101", "2025-03-01", "9:55")   # 発走済み(時の桁がそろわない表記でも比べる)
+    add_entry_start(conn, "202505010102", "2025-03-01", "13:00")  # 発走時刻ちょうどは更新しない
+    add_entry_start(conn, "202505010103", "2025-03-01", "15:40")  # 未発走だが、あとで結果を入れる
+    add_entry_start(conn, "202505010105", "2025-02-22", "15:40")  # 過去の開催日(発走時刻があっても書き換えない)
+    # 202505010104 は出馬表の行なし(発走時刻が分からない)
+    tables = [pred_table(rid) for rid in ("202505010101", "202505010102", "202505010103", "202505010104")]
+    tables.append(pred_table("202505010105", "2025-02-22"))  # 過去の開催日
+    for t in tables:
+        weekly.save_predictions(conn, t, dt.datetime(2025, 2, 28, 20))
+    add_result(conn, "202505010103", "2025-03-01", [1, 2, 3, 4, 5])  # 結果が出たら未発走扱いでも書き換えない
+    t = pd.concat(tables, ignore_index=True); t["win_odds"] = 99.0
+    assert gui.save_prediction(conn, t, now=dt.datetime(2025, 3, 1, 13), refresh_unstarted=True) == 0
+    assert conn.execute("SELECT COUNT(*) FROM predictions WHERE win_odds = 99.0").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM predictions_history").fetchone()[0] == 0
+
+
+def test_gui_refresh_replaces_whole_race_when_a_runner_is_scratched():
+    """出走取消で頭数が減ったら、取消馬の旧行を残さずレース単位で入れ替える。"""
+    from keibaai import gui
+
+    conn = db.connect(":memory:")
+    add_entry_start(conn, "202505010101", "2025-03-01", "15:40")
+    weekly.save_predictions(conn, pred_table(), dt.datetime(2025, 2, 28, 20))
+    t = pred_table()
+    t = t[t["number"] != 5]  # 5番が出走取消
+    assert gui.save_prediction(conn, t, now=dt.datetime(2025, 3, 1, 13), refresh_unstarted=True) == 4
+    assert conn.execute("SELECT COUNT(*), MAX(number) FROM predictions").fetchone() == (4, 4)
+    assert conn.execute("SELECT COUNT(*) FROM predictions_history").fetchone()[0] == 5
+
+
+def test_gui_refresh_repeated_and_before_freeze_hour():
+    """同じ時刻で何度更新しても履歴が衝突しない。凍結時刻より前の更新でも、refresh なら履歴に残る。"""
+    from keibaai import gui
+
+    conn = db.connect(":memory:")
+    add_entry_start(conn, "202505010101", "2025-03-01", "15:40")
+    weekly.save_predictions(conn, pred_table(), dt.datetime(2025, 2, 28, 20))
+    now = dt.datetime(2025, 3, 1, 13)
+    t = pred_table()
+    for odds in (50.0, 60.0, 99.0):
+        t["win_odds"] = odds
+        assert gui.save_prediction(conn, t, now=now, refresh_unstarted=True) == 5
+    assert conn.execute("SELECT COUNT(*) FROM predictions_history").fetchone()[0] == 15
+    assert conn.execute("SELECT win_odds FROM predictions WHERE number = 1").fetchone()[0] == 99.0
+
+    conn = db.connect(":memory:")
+    add_entry_start(conn, "202505010101", "2025-03-01", "15:40")
+    weekly.save_predictions(conn, pred_table(), dt.datetime(2025, 2, 28, 20))
+    t = pred_table(); t["win_odds"] = 99.0
+    assert gui.save_prediction(conn, t, now=dt.datetime(2025, 3, 1, 8), refresh_unstarted=True) == 5
+    assert conn.execute("SELECT COUNT(*) FROM predictions_history").fetchone()[0] == 5
+
+
+def test_gui_refresh_and_late_ok_in_one_save():
+    """未保存の結果後レース(late_ok で after_result=1)と保存済みの未発走レース(refresh)が、同じ保存に混ざってもよい。"""
+    from keibaai import gui
+
+    conn = db.connect(":memory:")
+    add_entry_start(conn, "202505010101", "2025-03-01", "15:40")
+    weekly.save_predictions(conn, pred_table("202505010101"), dt.datetime(2025, 2, 28, 20))
+    add_result(conn, "202505010102", "2025-03-01", [1, 2, 3, 4, 5])  # 結果あり・未保存
+    t = pd.concat([pred_table("202505010101"), pred_table("202505010102")], ignore_index=True)
+    t.loc[t["race_id"] == "202505010101", "win_odds"] = 99.0
+    assert gui.save_prediction(conn, t, now=dt.datetime(2025, 3, 1, 13), refresh_unstarted=True) == 10
+    rows = conn.execute("SELECT race_id, win_odds, after_result FROM predictions WHERE number = 1 "
+                        "ORDER BY race_id").fetchall()
+    assert rows == [("202505010101", 99.0, 0), ("202505010102", 2.0, 1)]
+    t2 = pred_table("202505010102"); t2["win_odds"] = 55.0  # 結果後の保存は、次の refresh でも書き換えない
+    assert gui.save_prediction(conn, t2, now=dt.datetime(2025, 3, 1, 14), refresh_unstarted=True) == 0
+    assert conn.execute("SELECT win_odds FROM predictions WHERE race_id = '202505010102' AND number = 1"
+                        ).fetchone()[0] == 2.0
+
+
+def test_predictions_history_has_all_prediction_columns():
+    """退避の INSERT が PRED_COLS で列を指定するので、履歴の表にも同じ列が全部あることを確かめる。"""
+    conn = db.connect(":memory:")
+    have = {r[1] for r in conn.execute("PRAGMA table_info(predictions_history)")}
+    assert set(weekly.PRED_COLS) <= have
+
+
 def test_saved_before_race_is_not_counted_as_after_results():
     conn = db.connect(":memory:")
     weekly.save_predictions(conn, pred_table(), dt.datetime(2025, 2, 28, 20))

@@ -29,12 +29,33 @@ FREEZE_HOUR = 9  # 開催日のこの時刻以降は、保存済みの予想を�
 LATE_DAYS = 7  # 予想を保存していないレースは、この日数までなら結果のあとでも保存できる(画面で予想したときと、自動の予想)
 
 
-def save_predictions(conn: sqlite3.Connection, table: pd.DataFrame, now: dt.datetime, late_ok: bool = False) -> int:
+def _unstarted_today(conn: sqlite3.Connection, today: str, now: dt.datetime) -> set[str]:
+    """開催当日のレースのうち、出馬表の発走時刻がまだ来ていないもの。発走時刻が分からないレースは含めない。"""
+    out = set()
+    for race_id, start in conn.execute("SELECT race_id, start_time FROM entry_races WHERE date = ?", (today,)):
+        if not start:
+            continue
+        parts = str(start).split(":")  # 発走時刻は「9:55」のように時の桁がそろわないことがある
+        try:
+            starts_at = dt.datetime.combine(now.date(), dt.time(int(parts[0]), int(parts[1])))
+        except (ValueError, IndexError):
+            continue
+        if now < starts_at:
+            out.add(race_id)
+    return out
+
+
+def save_predictions(conn: sqlite3.Connection, table: pd.DataFrame, now: dt.datetime, late_ok: bool = False,
+                     *, refresh_unstarted: bool = False) -> int:
     """印を付けて保存する。結果が出たレースと、凍結した予想は保存しない。保存した頭数を返す。
 
     予想は開催日の前日までと、当日の朝(FREEZE_HOUR 時前)なら、取り直したオッズで更新できる。
     late_ok なら、予想を保存していない直近 LATE_DAYS 日以内のレースは、結果が出たあとでも保存する
     (発走前に保存しそびれたレースも回顧できるように)。そのレースは after_result=1 にし、回顧で区別する。
+    refresh_unstarted なら(画面で予想し直したとき)、開催当日のレースは発走前で結果も出ていなければ、
+    FREEZE_HOUR 以降でも取り直した予想で更新する。更新するレースは、置き換える前の行を
+    predictions_history に退避してからレース単位で入れ替える(出走取消になった馬の旧行を残さない)。
+    発走時刻が分からないレースと、過去の開催日の予想は、refresh_unstarted でも書き換えない。
     """
     t = add_marks(table)
     t["saved_at"] = now.isoformat(timespec="seconds")
@@ -50,11 +71,24 @@ def save_predictions(conn: sqlite3.Connection, table: pd.DataFrame, now: dt.date
         saved = {r[0] for r in conn.execute("SELECT race_id FROM predictions")}
         oldest = (now.date() - dt.timedelta(days=LATE_DAYS)).isoformat()
         keep |= ~t["race_id"].isin(saved) & (t["date"] >= oldest) & (t["date"] <= now.date().isoformat())
+    replaced: set[str] = set()
+    if refresh_unstarted:
+        today = now.date().isoformat()
+        open_races = _unstarted_today(conn, today, now) - finished
+        keep |= t["race_id"].isin(open_races) & (t["date"] == today)
+        replaced = open_races & {r[0] for r in conn.execute(
+            "SELECT race_id FROM predictions WHERE date = ?", (today,))}
     t["after_result"] = t["race_id"].isin(finished).astype(int)
     t = t.reindex(columns=[*t.columns, *(c for c in PRED_COLS if c not in t)])  # 要素の列がない表(古い予想)でも保存する
     t = t[keep][PRED_COLS]
     t = t.astype(object).where(t.notna(), None)
     with conn:
+        for race_id in sorted(replaced & set(t["race_id"])):
+            conn.execute(
+                f"INSERT INTO predictions_history ({','.join(PRED_COLS)},archived_at) "
+                f"SELECT {','.join(PRED_COLS)},? FROM predictions WHERE race_id = ?",
+                (now.isoformat(timespec="seconds"), race_id))
+            conn.execute("DELETE FROM predictions WHERE race_id = ?", (race_id,))
         conn.executemany(
             f"INSERT OR REPLACE INTO predictions ({','.join(PRED_COLS)}) VALUES ({','.join('?' * len(PRED_COLS))})",
             t.itertuples(index=False, name=None))
